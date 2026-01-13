@@ -1,0 +1,1045 @@
+@echo off
+title STM Machine Backup V2.0
+echo RUNNING STM Machine Backup V2.0
+setlocal EnableExtensions EnableDelayedExpansion
+
+rem STM Machine Backup V2.0 - 07.01.2026
+rem - Doing backup of various file - include.lst
+rem - Various files excluded from backup - exclude.lst
+rem - Stage tree with prefixes (C_ProgramData, C_Eckelmann)
+rem - Creating Logfile with important information for backup
+rem - Copying files from TOOLS to different folders on PC
+rem - Updating history settings of fx TOOLS
+rem - Creating zip file with all data and logfile
+
+set "BASEDIR=%~dp0"
+set "TOOLSDIR=%BASEDIR%TOOLS"
+set "BACKUPDIR=%BASEDIR%BACKUP"
+set "SEVENZIP=%TOOLSDIR%\7za.exe"
+set "INCLUDE_RAW=%BASEDIR%include.lst"
+set "EXCLUDE_RAW=%BASEDIR%exclude.lst"
+
+set "EX_XF_GLOBAL="
+set "EX_XF_NUM="
+set "EX_XF_IGEMS="
+set "EX_XD_GLOBAL="
+
+set "KEEP_LAST=14"
+set "ZIP_OPTS=-tzip -ssw -mx=7"
+
+rem 1 = log missing include paths, 0 = quiet
+set "LOG_MISS=0"
+
+rem Ensure dirs
+if not exist "%BACKUPDIR%" mkdir "%BACKUPDIR%" >nul 2>&1
+set "LOGDIR=%BASEDIR%LOGS"
+if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
+
+rem WORKDIR
+set "WORKDIR=%BASEDIR%WORK"
+if not exist "%WORKDIR%" mkdir "%WORKDIR%" >nul 2>&1
+
+rem Checks
+if not exist "%SEVENZIP%" (echo ERROR: 7z CLI missing & pause & exit /b 2)
+if not exist "%INCLUDE_RAW%" (echo ERROR: include.lst missing & pause & exit /b 2)
+
+rem Date stamp
+for /f "tokens=2 delims==" %%A in ('wmic os get LocalDateTime /value 2^>nul ^| find "="') do set "DT=%%A"
+if not defined DT (
+  echo ERROR: WMIC datetime failed
+  pause
+  exit /b 3
+)
+set "STAMP=%DT:~0,8%"
+set "TIMESTAMP=%DT:~8,4%"
+
+set "ARCHIVE=%BACKUPDIR%\MachineBackup_%STAMP%_%TIMESTAMP%.zip"
+set "LOGFILE=%LOGDIR%\MachineBackup_%STAMP%_%TIMESTAMP%.log"
+
+echo Collecting Various Data (Backup Data, PC Data, Network Data, IGEMS Data)
+
+set "INCLUDE_EXP=%WORKDIR%\include.expanded.lst"
+set "STAGE=%WORKDIR%\STM_BackupStage_%STAMP%_%TIMESTAMP%"
+set "RBLOG=%WORKDIR%\robocopy_%STAMP%_%TIMESTAMP%.tmp.log"
+set "T_START=%TIME%"
+set "HOST=%COMPUTERNAME%"
+set "USERN=%USERNAME%"
+
+rem  OS / Windows Version
+set "OS_NAME="
+set "OS_RELEASE="
+set "OS_BUILDNUM="
+set "OS_UBR="
+set "OS_LABEL="
+
+for /f "tokens=2,*" %%A in ('
+  reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v ProductName 2^>nul ^| find /i "ProductName"
+') do set "OS_NAME=%%B"
+
+for /f "tokens=2,*" %%A in ('
+  reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v DisplayVersion 2^>nul ^| find /i "DisplayVersion"
+') do set "OS_RELEASE=%%B"
+
+for /f "tokens=2,*" %%A in ('
+  reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentBuildNumber 2^>nul ^| find /i "CurrentBuildNumber"
+') do set "OS_BUILDNUM=%%B"
+
+for /f "tokens=2,*" %%A in ('
+  reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v UBR 2^>nul ^| find /i "UBR"
+') do set "OS_UBR=%%B"
+
+set "UBR_DEC=%OS_UBR%"
+echo %UBR_DEC% | findstr /i "^0x" >nul
+if not errorlevel 1 (
+  set /a UBR_DEC=%OS_UBR%
+)
+
+set "OS_BUILD=%OS_BUILDNUM%.%UBR_DEC%"
+set "OS_LABEL=%OS_NAME%"
+set /a _B=%OS_BUILDNUM% 2>nul
+if not errorlevel 1 (
+  if %_B% GEQ 22000 (
+    echo %OS_LABEL% | findstr /i "Windows 11" >nul
+    if errorlevel 1 (
+      set "OS_LABEL=Windows 11 Pro"
+    )
+  )
+)
+
+set "MODEL="
+for /f "tokens=2 delims==" %%A in ('wmic computersystem get model /value 2^>nul ^| find "="') do set "MODEL=%%A"
+if "%MODEL%"=="" set "MODEL=UNKNOWN"
+
+set "BIOS_SN="
+for /f "tokens=2 delims==" %%A in ('wmic bios get serialnumber /value 2^>nul ^| find "="') do set "BIOS_SN=%%A"
+if "%BIOS_SN%"=="" set "BIOS_SN=UNKNOWN"
+
+> "%INCLUDE_EXP%" (rem.)
+if exist "%RBLOG%" del /f /q "%RBLOG%" >nul 2>&1
+
+rem Log header
+(
+  echo ---BACKUP Details---
+  echo START   : %DATE% %TIME%
+  echo SCRIPT  : %~f0
+  echo TOOL    : %SEVENZIP%
+  echo ARCHIVE : %ARCHIVE%
+  echo INCLUDE : %INCLUDE_RAW%
+  echo STAGE   : %STAGE%
+  echo LOG     : %LOGFILE%
+  echo.
+) >> "%LOGFILE%"
+
+(
+  echo ---PC Details---
+  echo HOST    : %HOST%
+  echo USER    : %USERN%
+  echo MODEL   : %MODEL%
+  echo BIOS_SN : %BIOS_SN%
+  echo OS      : %OS_LABEL%
+  echo Release : %OS_RELEASE%
+  echo Build   : %OS_BUILD%
+  echo.
+) >> "%LOGFILE%"
+
+echo ---NETWORK Details (IPv4)--->> "%LOGFILE%"
+
+for /f "tokens=1,* delims==" %%A in ('
+  wmic nic where "NetConnectionID is not null" get Index^,NetConnectionID /value 2^>nul ^| find "="
+') do (
+  if /i "%%A"=="Index" set "IDX=%%B"
+  if /i "%%A"=="NetConnectionID" (
+    set "NAME=%%B"
+    call :LOG_NIC_IPV4 "!IDX!" "!NAME!"
+  )
+)
+
+echo.>> "%LOGFILE%"
+echo ---IGEMS Details--->> "%LOGFILE%"
+
+call :LOG_IGEMS_APPS_ONLY
+
+echo.>> "%LOGFILE%"
+echo ---LOGGING Details--->> "%LOGFILE%"
+
+rem  Expand include.lst -> real existing paths (wildcards)
+set /a INC_TOTAL=0
+set /a INC_OK=0
+echo [STEP] Expanding include.lst>> "%LOGFILE%"
+
+for /f "usebackq delims=" %%L in ("%INCLUDE_RAW%") do (
+  set /a INC_TOTAL+=1
+  call :EXPAND_INCLUDE "%%L"
+)
+call :REMOVE_LAST_INCLUDE_LINE
+(
+  echo.
+  echo [INFO] Include lines read : %INC_TOTAL%
+  echo [INFO] Include paths expanded/kept : %INC_OK%
+  echo.
+  echo [INFO] INCLUDE_EXP content:
+  type "%INCLUDE_EXP%"
+  echo.
+) >> "%LOGFILE%"
+
+
+if %INC_OK% LEQ 0 (
+  echo ERROR: ZERO valid include paths after expansion. Fix include.lst >> "%LOGFILE%"
+  echo ERROR: No valid include paths. See log: "%LOGFILE%"
+  pause
+  exit /b 10
+)
+
+call :LOAD_EXCLUDES
+
+echo Collecting Backup Data
+
+rem Progress counter
+for /f %%C in ('find /v /c "" ^< "%INCLUDE_EXP%"') do set "TOTAL=%%C"
+set /a CUR=0
+
+rem  Build staging tree with prefixes
+echo [STEP] Building staging folder tree>> "%LOGFILE%"
+
+if exist "%STAGE%" rmdir /s /q "%STAGE%" >> "%LOGFILE%" 2>&1
+mkdir "%STAGE%" >> "%LOGFILE%" 2>&1
+
+for /f "usebackq delims=" %%P in ("%INCLUDE_EXP%") do (
+  set /a CUR+=1
+  echo [!CUR!/!TOTAL!] %%P
+  title STM Backup !CUR! von !TOTAL!
+  call :STAGE_ONE "%%P"
+)
+
+for /f %%C in ('dir /a-d /s /b "%STAGE%\*" 2^>nul ^| find /c /v ""') do set "STAGE_FILES=%%C"
+if "%STAGE_FILES%"=="0" (
+  echo ERROR: Stage has 0 files. Aborting backup.>> "%LOGFILE%"
+  echo ERROR: Stage empty. See log: "%LOGFILE%"
+  exit /b 20
+)
+title STM Machine Backup V2.0
+echo Creating Backup File
+
+"%SEVENZIP%" a %ZIP_OPTS% "%ARCHIVE%" "%STAGE%\*" >nul 2>&1
+set "ZIP_RC=%errorlevel%"
+
+(
+  echo.
+  echo [7z] Archive creation finished
+  echo [7z] ExitCode=%ZIP_RC%
+) >> "%LOGFILE%"
+
+if not "%ZIP_RC%"=="0" (
+  echo ERROR: 7z failed. See console output.>> "%LOGFILE%"
+  pause
+  exit /b 1
+)
+
+echo Testing Backup File
+
+"%SEVENZIP%" t "%ARCHIVE%" >nul 2>&1
+set "ZIP_TEST_RC=%errorlevel%"
+
+(
+  echo.
+  echo [7z] Archive test finished
+  echo [7z] TestExitCode=%ZIP_TEST_RC%
+) >> "%LOGFILE%"
+
+if not "%ZIP_TEST_RC%"=="0" (
+  echo ERROR: 7z test failed.>> "%LOGFILE%"
+  pause
+  exit /b 1
+)
+
+rem  Stage KPI summary
+set "STAGE_FILES=0"
+set "STAGE_DIRS=0"
+
+for /f %%C in ('dir /a-d /s /b "%STAGE%\*" 2^>nul ^| find /c /v ""') do (
+  set "STAGE_FILES=%%C"
+)
+
+for /f %%C in ('dir /ad /s /b "%STAGE%\*" 2^>nul ^| find /c /v ""') do (
+  set "STAGE_DIRS=%%C"
+)
+
+echo Start Copying files
+call :COPYINGFILES >nul 2>&1
+
+echo Update FXLog file
+call :UPDATE_FXLOG_COUNT
+
+echo Start clean up
+
+rem Retention
+set /a COUNT=0
+for /f "delims=" %%F in ('dir /b /o-d "%BACKUPDIR%\MachineBackup_*.zip" 2^>nul') do (
+  set /a COUNT+=1
+  if !COUNT! GTR %KEEP_LAST% del /f /q "%BACKUPDIR%\%%F" >> "%LOGFILE%" 2>&1
+)
+
+rem Cleanup stage
+rmdir /s /q "%STAGE%" >> "%LOGFILE%" 2>&1
+set "T_END=%TIME%"
+
+rem Stage count
+set "ZIPSIZE=UNKNOWN"
+for %%Z in ("%ARCHIVE%") do set "ZIPSIZE=%%~zZ"
+
+(
+  echo.
+  echo ---BACKUP Summary---
+  echo END     : %DATE% %TIME%
+  echo RUNTIME : Start=%T_START% End=%T_END%
+  echo RESULT  : OK
+  echo FILES   : %STAGE_FILES%
+  echo FOLDERS : %STAGE_DIRS%
+  echo ZIP     : %ARCHIVE%
+  echo ZIPSIZE : %ZIPSIZE% bytes
+) >> "%LOGFILE%"
+
+echo Adding Logfile to Backup File
+
+set "LOGCOPY=%WORKDIR%\MachineBackup_%STAMP%_%TIMESTAMP%.log"
+
+rem Copy logfile
+copy /y "%LOGFILE%" "%LOGCOPY%" >nul 2>&1
+
+rem Add logfile copy to archive
+"%SEVENZIP%" a -tzip "%ARCHIVE%" "%LOGCOPY%" >nul 2>&1
+set "ZIP_LOG_RC=%errorlevel%"
+
+(
+  echo.
+  echo [7z] Logfile added to archive
+  echo [7z] AddLogExitCode=%ZIP_LOG_RC%
+) >> "%LOGFILE%"
+
+del /f /q "%LOGCOPY%" >nul 2>&1
+
+if exist "%LOGDIR%" (
+  rmdir /s /q "%LOGDIR%" >nul 2>&1
+)
+
+if exist "%WORKDIR%" (
+  rmdir /s /q "%WORKDIR%" >nul 2>&1
+)
+
+title STM Machine Backup DONE
+echo.
+echo Backup completed: %CUR% of %TOTAL% folders processed
+echo Thank you for using STM-MachineBackup
+timeout /t 5 /nobreak >NUL
+exit /b 0
+
+rem SUBROUTINES
+
+:LOAD_EXCLUDES
+setlocal EnableExtensions EnableDelayedExpansion
+
+set "XD="
+
+if not exist "%EXCLUDE_RAW%" (
+  >> "%LOGFILE%" echo [INFO] exclude.lst not found - excludes disabled
+  endlocal & set "EX_XD_GLOBAL=" & goto :eof
+)
+
+for /f "usebackq delims=" %%L in ("%EXCLUDE_RAW%") do (
+  set "T=%%L"
+  call :TRIM
+
+  if not "!T!"=="" if not "!T:~0,1!"==";" (
+    if exist "!T!\*" (
+      set "XD=!XD! /XD "!T!""
+    ) else if exist "!T!" (
+      for %%F in ("!T!") do (
+        set "XD=!XD! /XF "%%~fF""
+      )
+    )
+  )
+)
+
+endlocal & (
+  set "EX_XD_GLOBAL=%XD%"
+)
+
+>> "%LOGFILE%" echo [INFO] Excludes loaded from exclude.lst:
+>> "%LOGFILE%" echo [INFO] %EX_XD_GLOBAL%
+goto :eof
+
+
+:TRIM
+for /f "tokens=* delims= " %%A in ("!T!") do set "T=%%A"
+goto :eof
+
+:EXPAND_INCLUDE
+set "T=%~1"
+call :TRIM
+if /i "!T!"=="@IGEMS_SHARED_ALL@" (
+  call :ADD_IGEMS_SHARED_ALL
+  goto :eof
+)
+if "!T!"=="" goto :eof
+if "!T:~0,1!"==";" goto :eof
+
+echo(!T! | findstr /c:"*" >nul
+if !errorlevel! EQU 0 (
+  call :EXPAND_WILDCARD "!T!"
+  goto :eof
+)
+
+if exist "!T!" (
+  >> "%INCLUDE_EXP%" echo(!T!
+  set /a INC_OK+=1
+) else (
+  if "%LOG_MISS%"=="1" echo [MISS] !T!>> "%LOGFILE%"
+)
+goto :eof
+
+:EXPAND_WILDCARD
+set "PATT=%~1"
+for /f "tokens=1* delims=*" %%A in ("%PATT%") do (
+  set "BASE=%%A"
+  set "REST=%%B"
+)
+for /d %%D in ("!BASE!*") do (
+  if exist "%%D!REST!" (
+    >> "%INCLUDE_EXP%" echo(%%D!REST!
+    set /a INC_OK+=1
+  )
+)
+goto :eof
+
+:STAGE_ONE
+set "FULL=%~1"
+set "FULL=%FULL:"=%"
+for /f "tokens=* delims= " %%T in ("%FULL%") do set "FULL=%%T"
+if "%FULL%"=="" goto :eof
+
+call :STARTSWITH "%FULL%" "%BASEDIR:~0,-1%" && goto :eof
+
+set "DRV=%FULL:~0,1%"
+for /f "tokens=2 delims=\ " %%R in ("%FULL%") do set "ROOT=%%R"
+if "%ROOT%"=="" goto :eof
+set "PREFIX=%DRV%_%ROOT%"
+
+set "REL=%FULL:~3%"
+
+set "REL2="
+for /f "tokens=1* delims=\" %%a in ("%REL%") do set "REL2=%%b"
+
+set "TARGETROOT=%STAGE%\%PREFIX%"
+
+echo [COPY] %FULL%>> "%LOGFILE%"
+
+if exist "%FULL%\*" (
+  if defined REL2 (
+    call :ROBOCOPY_SCOPED "%FULL%" "%TARGETROOT%\%REL2%"
+  ) else (
+    call :ROBOCOPY_SCOPED "%FULL%" "%TARGETROOT%"
+  )
+) else (
+  if defined REL2 (
+    call :COPYFILE_SCOPED "%FULL%" "%TARGETROOT%\%REL2%"
+  ) else (
+    call :COPYFILE_SCOPED "%FULL%" "%TARGETROOT%"
+  )
+)
+goto :eof
+
+:ROBOCOPY_SCOPED
+set "SRC=%~1"
+set "DST=%~2"
+
+set "SRC=%SRC:"=%"
+set "DST=%DST:"=%"
+
+if "%SRC:~-1%"=="\" if not "%SRC:~3%"=="" set "SRC=%SRC:~0,-1%"
+if "%DST:~-1%"=="\" if not "%DST:~3%"=="" set "DST=%DST:~0,-1%"
+
+mkdir "%DST%" >nul 2>&1
+
+robocopy "%SRC%" "%DST%" ^
+  /E /R:1 /W:1 ^
+  /NFL /NDL /NJH /NJS ^
+  /XJ /XJD /XJF ^
+  %EX_XD_GLOBAL% ^
+  /LOG+:"%RBLOG%" >nul
+
+call :RBLOG_FLUSH
+goto :eof
+
+
+:RBLOG_FLUSH
+if not exist "%RBLOG%" goto :eof
+
+setlocal EnableDelayedExpansion
+set "FLAG_LOCK=0"
+
+for /f "usebackq delims=" %%L in ("%RBLOG%") do (
+  set "LINE=%%L"
+
+  echo !LINE! | findstr /i /c:"von einem anderen Prozess verwendet" /c:"used by another process" >nul
+  if not errorlevel 1 (
+    echo [RB][LOCKED] !LINE!>> "%LOGFILE%"
+    set "FLAG_LOCK=1"
+  ) else (
+    if "!FLAG_LOCK!"=="1" (
+      echo [RB][LOCKED][FILE] !LINE!>> "%LOGFILE%"
+      set "FLAG_LOCK=0"
+    )
+  )
+
+  echo !LINE! | findstr /i /c:"FEHLER" /c:"ERROR" /c:"WARNUNG" /c:"WARNING" /c:"FAILED" /c:"EXTRA" /c:"Access is denied" /c:"Zugriff verweigert" /c:"too long" /c:"The filename or extension is too long" /c:"123" >nul
+  if not errorlevel 1 echo [RB] !LINE!>> "%LOGFILE%"
+)
+
+endlocal
+del /f /q "%RBLOG%" >nul 2>&1
+goto :eof
+
+:COPYFILE_SCOPED
+set "SRCF=%~1"
+set "DSTF=%~2"
+
+set "SRCF=%SRCF:"=%"
+set "DSTF=%DSTF:"=%"
+
+if /i "%SRCF%"=="C:\ProgramData\Cutting\SNAPSHOT" goto :eof
+
+if /i "%SRCF:~0,13%"=="C:\Projekt\NUM" (
+  call :MATCH_EXT "%SRCF%" ".opt"  && goto :eof
+  call :MATCH_EXT "%SRCF%" ".~u"   && goto :eof
+  call :MATCH_END "%SRCF%" ".bootinfo" && goto :eof
+  call :MATCH_END "%SRCF%" ".bootinfo_guids" && goto :eof
+  call :MATCH_END "%SRCF%" ".compileinfo" && goto :eof
+)
+
+if /i "%SRCF:~0,15%"=="C:\Projekt\Igems" (
+  if /i "%~nx1"=="Setup.exe" goto :eof
+  if /i "%~nx1"=="Sentinel7.6.0.exe" goto :eof
+  call :MATCH_EXT "%SRCF%" ".exe" && goto :eof
+)
+
+for %%D in ("%DSTF%") do mkdir "%%~dpD" >nul 2>&1
+copy /y "%SRCF%" "%DSTF%" >> "%LOGFILE%" 2>&1
+goto :eof
+
+
+:MATCH_EXT
+set "F=%~1"
+set "E=%~2"
+set "TAIL=%F:~-4%"
+if /i "%TAIL%"=="%E%" exit /b 0
+exit /b 1
+
+:MATCH_END
+set "F=%~1"
+set "S=%~2"
+set "L=!S!"
+set "N=0"
+:__lenloop
+if not "!L:~%N%,1!"=="" set /a N+=1 & goto __lenloop
+set "TAIL=!F:~-%N%!"
+if /i "!TAIL!"=="%S%" exit /b 0
+exit /b 1
+
+:STARTSWITH
+setlocal EnableDelayedExpansion
+set "A=%~1"
+set "B=%~2"
+set /a BL=0
+:__bl
+if not "!B:~%BL%,1!"=="" set /a BL+=1 & goto __bl
+if /i "!A:~0,%BL%!"=="%~2" (endlocal & exit /b 0)
+endlocal & exit /b 1
+
+:ADD_IGEMS_SHARED_ALL
+setlocal EnableDelayedExpansion
+
+set "IGEMS_BASE=C:\ProgramData\IGEMS Software\IGEMS"
+if not exist "%IGEMS_BASE%" (
+  echo [IGEMS][MISS] Base folder not found: %IGEMS_BASE%>> "%LOGFILE%"
+  endlocal & goto :eof
+)
+
+echo [STEP] IGEMS Shared (ALL versions)>> "%LOGFILE%"
+
+set "SEEN=;"
+
+for /d %%V in ("%IGEMS_BASE%\*") do (
+  set "VER=%%~nxV"
+  set "P="
+
+if exist "%%V\SystemVariables.xml" (
+  call :IGEMS_EXTRACT_PATHSHARED "%%V\SystemVariables.xml" P
+) else (
+  echo [IGEMS][MISS] !VER! SystemVariables.xml missing>> "%LOGFILE%"
+)
+
+if not defined P (
+  if exist "%%V\Shared\*" (
+    set "P=%%V\Shared"
+  )
+)
+
+  if defined P (
+    set "P=!P:<PathShared>=!"
+    set "P=!P:</PathShared>=!"
+
+    set "P=!P:"=!"
+
+    for /f "tokens=* delims= " %%T in ("!P!") do set "P=%%T"
+
+    if "!P:~-1!"=="^"" set "P=!P:~0,-1!"
+    if "!P:~-1!"==">"  set "P=!P:~0,-1!"
+    if "!P:~-1!"==" "  set "P=!P:~0,-1!"
+    if "!P:~-1!"=="^"" set "P=!P:~0,-1!"
+    if "!P:~-1!"==">"  set "P=!P:~0,-1!"
+    if "!P:~-1!"==" "  set "P=!P:~0,-1!"
+
+    if exist "!P!\*" (
+      echo !SEEN! | findstr /i /c:";!P!;" >nul
+      if errorlevel 1 (
+        set "SEEN=!SEEN!!P!;"
+        >> "%INCLUDE_EXP%" echo(!P!
+        set /a INC_OK+=1
+      ) else (
+        echo [IGEMS][SKIP] !VER! duplicate: !P!>> "%LOGFILE%"
+      )
+    ) else (
+      echo [IGEMS][MISS] !VER! Shared missing: !P!>> "%LOGFILE%"
+    )
+  ) else (
+    echo [IGEMS][MISS] !VER! PathShared not found>> "%LOGFILE%"
+  )
+)
+
+endlocal & goto :eof
+
+:IGEMS_EXTRACT_PATHSHARED
+setlocal EnableDelayedExpansion
+set "XMLFILE=%~1"
+set "OUTVAR=%~2"
+
+set "VAL="
+set "CAP=0"
+
+for /f "usebackq delims=" %%L in ("%XMLFILE%") do (
+  set "L=%%L"
+
+  if "!CAP!"=="1" (
+    if not "!L:</PathShared>=!"=="!L!" (
+      set "TMP=!L!</PathShared>=!"
+      set "TMP=!TMP:</PathShared>*=!"
+      set "VAL=!VAL!!TMP!"
+      set "CAP=0"
+    ) else (
+      set "VAL=!VAL!!L!"
+    )
+  ) else (
+    if not "!L:<PathShared>=!"=="!L!" (
+      set "TMP=!L:*<PathShared>=!"
+      if not "!TMP:</PathShared>=!"=="!TMP!" (
+        set "TMP=!TMP:</PathShared>*=!"
+        set "VAL=!TMP!"
+        set "CAP=0"
+      ) else (
+        set "VAL=!TMP!"
+        set "CAP=1"
+      )
+    )
+  )
+)
+
+endlocal & set "%OUTVAR%=%VAL%" & goto :eof
+
+:LOG_NIC_IPV4
+setlocal EnableDelayedExpansion
+set "IDX=%~1"
+set "NAME=%~2"
+
+set "IPS="
+for /f "tokens=2 delims==" %%I in ('
+  wmic nicconfig where "IPEnabled=true and Index=%IDX%" get IPAddress /value 2^>nul ^| find "="
+') do set "IPS=%%I"
+
+if not defined IPS (
+  endlocal & goto :eof
+)
+
+set "IPS=!IPS:{=!"
+set "IPS=!IPS:}=!"
+set "IPS=!IPS:"=!"
+set "IPS=!IPS:,= !"
+
+set "IPV4="
+for %%X in (!IPS!) do (
+  echo %%X | findstr /r "^[0-9][0-9]*\.[0-9]" >nul
+  if not errorlevel 1 (
+    set "IPV4=%%X"
+  )
+)
+
+if defined IPV4 (
+  >> "%LOGFILE%" echo !NAME! : !IPV4!
+)
+
+endlocal & goto :eof
+
+:LOG_IGEMS_APPS_ONLY
+setlocal EnableDelayedExpansion
+
+set "IGEMS_SHARED_FILE=%WORKDIR%\igems_shared_%STAMP%_%TIMESTAMP%.lst"
+if exist "%IGEMS_SHARED_FILE%" del /f /q "%IGEMS_SHARED_FILE%" >nul 2>&1
+
+call :IGEMS_BUILD_SHARED_MAP "%IGEMS_SHARED_FILE%"
+
+set "FOUND=0"
+call :IGEMS_LIST_APPS_SIMPLE "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" "%IGEMS_SHARED_FILE%"
+call :IGEMS_LIST_APPS_SIMPLE "HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" "%IGEMS_SHARED_FILE%"
+call :IGEMS_LIST_APPS_SIMPLE "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" "%IGEMS_SHARED_FILE%"
+
+if "!FOUND!"=="0" (
+  >> "%LOGFILE%" echo (keine IGEMS Programme gefunden)
+)
+
+endlocal & goto :eof
+
+:IGEMS_LIST_APPS_SIMPLE
+setlocal EnableDelayedExpansion
+set "ROOT=%~1"
+set "MAP=%~2"
+
+for /f "usebackq delims=" %%K in (`reg query "%ROOT%" /s /f "IGEMS" 2^>nul ^| findstr /i /r "^HKEY"`) do (
+  set "DN="
+
+  for /f "tokens=2,*" %%A in ('reg query "%%K" /v DisplayName 2^>nul ^| find /i "DisplayName"') do set "DN=%%B"
+  if not defined DN (
+    for /f "tokens=1,2,*" %%a in ('reg query "%%K" /v DisplayName 2^>nul ^| findstr /i "DisplayName"') do set "DN=%%c"
+  )
+
+  if defined DN (
+    echo !DN! | findstr /i "IGEMS" >nul
+    if not errorlevel 1 (
+      set "FOUND=1"
+
+      set "SH="
+      call :IGEMS_SHARED_FROM_APPNAME "!DN!" "%MAP%" SH
+
+      if defined SH (
+        >> "%LOGFILE%" echo !DN! - !SH!
+      ) else (
+        >> "%LOGFILE%" echo !DN!
+      )
+    )
+  )
+)
+
+endlocal & (
+  if "%FOUND%"=="1" set "FOUND=1"
+) & goto :eof
+
+:IGEMS_SHARED_FROM_APPNAME
+setlocal EnableDelayedExpansion
+set "APP=%~1"
+set "MAP=%~2"
+set "OUTVAR=%~3"
+set "RVER="
+
+for /f "tokens=1,2 delims=R" %%a in ("!APP!") do (
+  set "REST=%%b"
+)
+if defined REST (
+  set "REST=!REST: =!"
+  if "!REST:~0,4!"=="2022" set "RVER=22"
+  if "!REST:~0,4!"=="2023" set "RVER=23"
+  if "!REST:~0,4!"=="2024" set "RVER=24"
+  if "!REST:~0,4!"=="2025" set "RVER=25"
+  if "!REST:~0,4!"=="2020" set "RVER=20"
+  if "!REST:~0,4!"=="2019" set "RVER=19"
+  if "!REST:~0,4!"=="2018" set "RVER=18"
+  if "!REST:~0,4!"=="2017" set "RVER=17"
+)
+
+if not defined RVER (
+  endlocal & set "%OUTVAR%=" & goto :eof
+)
+
+set "HIT="
+for /f "usebackq tokens=1,2 delims=|" %%a in (`findstr /b "!RVER!|" "%MAP%" 2^>nul`) do set "HIT=%%b"
+
+endlocal & set "%OUTVAR%=%HIT%" & goto :eof
+
+:IGEMS_BUILD_SHARED_MAP
+setlocal EnableDelayedExpansion
+set "OUT=%~1"
+
+set "IGEMS_BASE=C:\ProgramData\IGEMS Software\IGEMS"
+if not exist "%IGEMS_BASE%" (
+  endlocal & goto :eof
+)
+
+> "%OUT%" (rem.)
+
+for /d %%V in ("%IGEMS_BASE%\*") do (
+  set "VER=%%~nxV"
+  set "P="
+
+  if exist "%%V\SystemVariables.xml" (
+    call :IGEMS_EXTRACT_PATHSHARED "%%V\SystemVariables.xml" P
+  )
+
+  if not defined P (
+    if exist "%%V\Shared\*" set "P=%%V\Shared"
+  )
+
+  if defined P (
+    call :IGEMS_SANITIZE_PATH P
+
+    set "MAJOR="
+    for /f "tokens=1 delims=." %%m in ("!VER!") do set "MAJOR=%%m"
+
+    if exist "!P!\*" (
+      >> "%OUT%" echo !MAJOR!^|!P!
+    )
+  )
+)
+
+endlocal & goto :eof
+
+:IGEMS_SANITIZE_PATH
+setlocal EnableDelayedExpansion
+set "VARNAME=%~1"
+for %%# in ("!%VARNAME%!") do set "S=%%~#"
+
+set "S=!S:<PathShared>=!"
+set "S=!S:</PathShared>=!"
+set "S=!S:"=!"
+for /f "tokens=* delims= " %%T in ("!S!") do set "S=%%T"
+
+:__trim_tail
+if "!S:~-1!"=="^"" set "S=!S:~0,-1!" & goto __trim_tail
+if "!S:~-1!"==">"  set "S=!S:~0,-1!" & goto __trim_tail
+if "!S:~-1!"==" "  set "S=!S:~0,-1!" & goto __trim_tail
+
+if not "!S:~-1!"=="\" set "S=!S!\"
+
+endlocal & set "%VARNAME%=%S%" & goto :eof
+
+:COPYINGFILES
+setlocal EnableExtensions EnableDelayedExpansion
+
+set "SRC=%TOOLSDIR%"
+set "PROJ=C:\Projekt"
+set "LINKS=%USERPROFILE%\Desktop"
+
+>> "%LOGFILE%" echo.
+>> "%LOGFILE%" echo ---COPYING Details---
+>> "%LOGFILE%" echo [INFO] SOURCE  ="%SRC%"
+>> "%LOGFILE%" echo [INFO] PROJECT ="%PROJ%"
+>> "%LOGFILE%" echo [INFO] DESKTOP ="%LINKS%"
+
+REM Zielordner anlegen (Konsole still, Log nur OK/ERR)
+if not exist "%PROJ%\" (
+  mkdir "%PROJ%" >nul 2>&1
+  if errorlevel 1 (
+    >> "%LOGFILE%" echo [ERR] Create copy TO projectfolder failed: "%PROJ%"
+    endlocal & exit /b 0
+  ) else (
+    >> "%LOGFILE%" echo [OK]  Create copy TO projectfolder OK: "%PROJ%"
+  )
+) else (
+  >> "%LOGFILE%" echo [OK]  Copy TO projectfolder exists: "%PROJ%"
+)
+
+if not exist "%LINKS%\" (
+  mkdir "%LINKS%" >nul 2>&1
+  if errorlevel 1 (
+    >> "%LOGFILE%" echo [ERR] Create copy TO desktopfolder failed: "%LINKS%"
+    endlocal & exit /b 0
+  ) else (
+    >> "%LOGFILE%" echo [OK]  Create copy TO desktopfolder OK: "%LINKS%"
+  )
+) else (
+  >> "%LOGFILE%" echo [OK]  Copy TO desktopfolder exists: "%LINKS%"
+)
+
+REM Quelle prüfen
+if not exist "%SRC%\" (
+  >> "%LOGFILE%" echo [ERR] Copy FROM folder is missing: "%SRC%"
+  endlocal & exit /b 0
+)
+
+if exist "C:\ProgramData\Cutting\Policies\" (
+  >> "%LOGFILE%" echo [COPY] CuttingHMI password copied
+  call :COPY_ONE "%SRC%\SettingsGroups.xml" "C:\ProgramData\Cutting\Policies"
+  call :COPY_ONE "%SRC%\SettingsUsers.xml"  "C:\ProgramData\Cutting\Policies"
+) else (
+  >> "%LOGFILE%" echo [SKIP] CuttingHMI password NOT copied - folder missing
+)
+
+if exist "C:\Eckelmann\StdHMI\" (
+  >> "%LOGFILE%" echo [COPY] StdHMI password copied
+  call :COPY_ONE "%SRC%\StdHMI.pwd" "C:\Eckelmann\StdHMI"
+) else (
+  >> "%LOGFILE%" echo [SKIP] StdHMI password NOT copied - folder missing
+)
+
+>> "%LOGFILE%" echo [COPY] Logo_Neu.ico copied
+call :COPY_ONE "%SRC%\Logo_Neu.ico"      "%PROJ%"
+
+>> "%LOGFILE%" echo [COPY] STM Helpdesk.url copied
+call :COPY_ONE "%SRC%\STM Helpdesk.url"  "%LINKS%"
+
+>> "%LOGFILE%" echo [COPY] STM Shop.url copied
+call :COPY_ONE "%SRC%\STM Shop.url"      "%LINKS%"
+
+>> "%LOGFILE%" echo [COPY] TeamViewer DE.exe copied
+call :COPY_ONE "%SRC%\TeamViewer DE.exe" "%PROJ%"
+
+>> "%LOGFILE%" echo [COPY] TeamViewer EN.exe copied
+call :COPY_ONE "%SRC%\TeamViewer EN.exe" "%PROJ%"
+
+for /f "tokens=3" %%A in ('reg query "HKCU\Control Panel\International" /v LocaleName 2^>nul ^| findstr /i "LocaleName"') do set "LANG2=%%A"
+if not defined LANG2 set "LANG2=en"
+set "LANG2=%LANG2:~0,2%"
+set "TVSRC="
+
+if /i "%LANG2%"=="de" (
+  if exist "%PROJ%\TeamViewer DE.exe" (
+    set "TVSRC=%PROJ%\TeamViewer DE.exe"
+  ) else if exist "%PROJ%\TeamViewer EN.exe" (
+    set "TVSRC=%PROJ%\TeamViewer EN.exe"
+    >> "%LOGFILE%" echo [WARN] DE requested but missing, fallback to EN
+  )
+) else (
+  if exist "%PROJ%\TeamViewer EN.exe" (
+    set "TVSRC=%PROJ%\TeamViewer EN.exe"
+  ) else if exist "%PROJ%\TeamViewer DE.exe" (
+    set "TVSRC=%PROJ%\TeamViewer DE.exe"
+    >> "%LOGFILE%" echo [WARN] EN requested but missing, fallback to DE
+  )
+)
+
+set "TVDST=%LINKS%\TeamViewer.exe"
+>> "%LOGFILE%" echo [INFO] TeamViewer select lang=%LANG2%
+
+if defined TVSRC (
+  copy /b /y "%TVSRC%" "%TVDST%" >nul 2>&1
+  if errorlevel 1 (
+    >> "%LOGFILE%" echo [ERR] TeamViewer copy failed: "%TVSRC%" -> "%TVDST%"
+  ) else (
+    >> "%LOGFILE%" echo [COPY]  TeamViewer copied to desktopfolder
+  )
+) else (
+  >> "%LOGFILE%" echo [ERR] No TeamViewer found in projectfolder
+)
+
+ver >nul
+
+endlocal & exit /b 0
+
+:COPY_ONE
+setlocal EnableExtensions
+set "SRCFILE=%~1"
+set "DSTDIR=%~2"
+
+if not exist "%SRCFILE%" (
+  >> "%LOGFILE%" echo [MISS] "%SRCFILE%"
+  endlocal & exit /b 0
+)
+
+if not exist "%DSTDIR%\" mkdir "%DSTDIR%" >nul 2>&1
+
+copy /b /y "%SRCFILE%" "%DSTDIR%\" >nul 2>&1
+
+if errorlevel 1 (
+  >> "%LOGFILE%" echo [ERR] copy failed: "%SRCFILE%" -> "%DSTDIR%"
+) else (
+  >> "%LOGFILE%" echo [OK]  copied: "%SRCFILE%" -> "%DSTDIR%"
+)
+
+endlocal & exit /b 0
+
+:UPDATE_FXLOG_COUNT
+setlocal EnableExtensions EnableDelayedExpansion
+
+set "FXLOG=C:\ProgramData\NUM\Flexium HMI\FXBrowser\Config\FXLog.ini"
+
+>> "%LOGFILE%" echo.
+>> "%LOGFILE%" echo ---UPDATE Details---
+
+if not exist "%FXLOG%" (
+    >> "%LOGFILE%" echo [SKIP] Not found FXLog.ini
+    goto :END
+)
+
+set "FXLOCAL=%WORKDIR%\FXLog.ini"
+set "FXOUT=%WORKDIR%\FXLog_out.ini"
+
+copy /y "%FXLOG%" "%FXLOCAL%" >nul 2>&1
+if errorlevel 1 (
+    >> "%LOGFILE%" echo [ERR] Copy to WORKDIR aborted
+    goto :END
+)
+
+type nul > "%FXOUT%"
+set "FOUND=0"
+set "LINES=0"
+
+for /f "usebackq delims=" %%L in (`type "%FXLOCAL%"`) do (
+    set /a LINES+=1
+    set "LINE=%%L"
+    
+    echo !LINE! | findstr /i "Count=" >nul
+    if !errorlevel! equ 0 (
+        echo Count=180>>"%FXOUT%"
+        set "FOUND=1"
+    ) else (
+        echo !LINE!>>"%FXOUT%"
+    )
+)
+
+if %LINES% equ 0 (
+    >> "%LOGFILE%" echo [ERR] File empty or Unicode error
+    goto :END
+)
+
+if %FOUND% equ 0 (
+    echo Count=180>>"%FXOUT%"
+    >> "%LOGFILE%" echo [WARN] Count= added at end of file
+)
+
+copy /y "%FXOUT%" "%FXLOG%" >nul 2>&1
+if errorlevel 1 (
+    >> "%LOGFILE%" echo [ERR] Write error, start script as ADMINISTRATOR!
+) else (
+    >> "%LOGFILE%" echo [OK] File updated sucessfully
+)
+
+:END
+endlocal
+exit /b 0
+
+
+:REMOVE_LAST_INCLUDE_LINE
+setlocal EnableExtensions EnableDelayedExpansion
+
+set "TMP=%WORKDIR%\include_trim_last.tmp"
+type nul > "%TMP%"
+
+set "LAST="
+
+for /f "usebackq delims=" %%L in ("%INCLUDE_EXP%") do (
+  if defined LAST (
+    >>"%TMP%" echo(!LAST!
+  )
+  set "LAST=%%L"
+)
+
+copy /y "%TMP%" "%INCLUDE_EXP%" >nul 2>&1
+del /f /q "%TMP%" >nul 2>&1
+
+endlocal & exit /b 0
